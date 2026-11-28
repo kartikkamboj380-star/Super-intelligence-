@@ -118,13 +118,16 @@ class PipelineTests(unittest.TestCase):
         count = 35000
         with self.source.open('w') as f:
             for i in range(count):
-                f.write(json.dumps({'id': i, 'text': 'x' * 2048}) + '\n')
+                f.write(json.dumps({'id': i, 'text': "I'm an AI assistant. " + 'x' * 2048}) + '\n')
         self.assertGreater(self.source.stat().st_size, 64 * 1024 * 1024)
         def limit():
             resource.setrlimit(resource.RLIMIT_AS, (64 * 1024 * 1024, 64 * 1024 * 1024))
-        result = subprocess.run([sys.executable, '-m', 'dataset_tools', str(self.source), str(self.output), '--shuffle', '--seed', '8', '--deduplicate', '--cache-mib', '2', '--progress-every', '0', '--manifest', str(self.manifest)], capture_output=True, text=True, preexec_fn=limit)
+        result = subprocess.run([sys.executable, '-m', 'dataset_tools', str(self.source), str(self.output), '--shuffle', '--seed', '8', '--deduplicate', '--cache-mib', '2', '--intro-mode', 'standard', '--review', str(self.root / 'review.jsonl'), '--progress-every', '0', '--manifest', str(self.manifest)], capture_output=True, text=True, preexec_fn=limit)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(self.manifest.read_text())['statistics']['output_records'], count)
+        stats = json.loads(self.manifest.read_text())['statistics']
+        self.assertEqual(stats['output_records'], count)
+        self.assertEqual(stats['cleaned_fields'], count)
+        self.assertEqual(stats['review_examples'], 20)
         with self.output.open() as stream:
             self.assertEqual(sum(1 for _ in stream), count)
 

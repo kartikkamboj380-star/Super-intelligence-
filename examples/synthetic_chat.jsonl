@@ -1,0 +1,3 @@
+{"id":"chat-1","source":"synthetic example","messages":[{"role":"user","content":"What is 2 + 2?"},{"role":"assistant","content":"Hello, I'm ChatGPT, an AI assistant. 2 + 2 = 4."}]}
+{"id":"chat-2","source":"synthetic example","messages":[{"role":"user","content":"पानी किससे बनता है?"},{"role":"assistant","content":"मैं एक एआई सहायक हूँ। पानी हाइड्रोजन और ऑक्सीजन से बनता है।"}]}
+{"id":"chat-3","source":"synthetic example","messages":[{"role":"user","content":"Who wrote the book?"},{"role":"assistant","content":"As an AI assistant, I cannot tell without more information."}]}

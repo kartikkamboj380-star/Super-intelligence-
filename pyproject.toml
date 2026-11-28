@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "responsible-dataset-tools"
-version = "0.2.0"
+version = "0.3.0"
 description = "Disk-backed, conservative JSONL preprocessing for AI research"
 readme = "README.md"
 requires-python = ">=3.9"
