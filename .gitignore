@@ -12,3 +12,4 @@ data/
 *.sqlite3
 .env
 .env.*
+!examples/synthetic_chat.jsonl

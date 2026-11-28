@@ -12,9 +12,8 @@ import sys
 import tempfile
 
 from . import __version__
+from .cleaning import custom_name_rules, strip_introductions
 
-# These are deliberately exact, opt-in prefixes, not a general identity detector.
-INTRO_PREFIXES = ("As an AI language model, ", "As an AI assistant, ")
 PROTECTED = frozenset(("license", "licence", "copyright", "attribution", "source", "provenance", "dataset_license", "source_url"))
 
 
@@ -87,26 +86,45 @@ def lines(stream, max_bytes, digest):
         yield number, None if oversized else data
 
 
-def clean(record, args, counts):
+def clean(record, args, counts, line_number):
+    changes = {"cleaned_fields": 0, "intro_rules": {}, "dropped_fields": {}, "review": []}
     for field in args.drop_field:
         if field in record:
             del record[field]
-            counts["dropped_fields"][field] += 1
-    for field in args.text_field:
-        text = record.get(field)
+            changes["dropped_fields"][field] = 1
+
+    def clean_value(container, field, location):
+        text = container.get(field)
         if not isinstance(text, str):
-            continue
+            return
         original = text
         if args.trim_text:
             text = text.strip()
-        for prefix in (list(INTRO_PREFIXES) if args.strip_ai_intros else []) + args.remove_prefix:
-            if text.startswith(prefix) and text[len(prefix):].strip():
-                text = text[len(prefix):]
-                break
-        if text != original:
-            record[field] = text
-            counts["cleaned_fields"] += 1
-    return record
+        text, rules = strip_introductions(text, args.intro_mode, args.remove_prefix, args.name_rules)
+        if text == original:
+            return
+        container[field] = text
+        changes["cleaned_fields"] += 1
+        for rule in rules:
+            changes["intro_rules"][rule] = changes["intro_rules"].get(rule, 0) + 1
+        if args.review and counts["review_examples"] + len(changes["review"]) < args.review_limit:
+            # Bounded snippets only, but still potentially sensitive: strictly opt-in.
+            example = {"line": line_number, "field": location, "rules": rules,
+                       "before": original[:args.review_chars], "after": text[:args.review_chars],
+                       "before_truncated": len(original) > args.review_chars,
+                       "after_truncated": len(text) > args.review_chars}
+            changes["review"].append(example)
+
+    for field in args.text_field:
+        clean_value(record, field, field)
+    for field in args.messages_field:
+        messages = record.get(field)
+        if not isinstance(messages, list):
+            continue
+        for index, message in enumerate(messages):
+            if isinstance(message, dict) and message.get("role") == "assistant":
+                clean_value(message, "content", f"{field}[{index}].content")
+    return changes
 
 
 def parser_factory():
@@ -123,7 +141,13 @@ def parser_factory():
     p.add_argument("--on-error", choices=("fail", "skip"), default="fail", help="Malformed, oversized, or non-object input lines (default: fail)")
     p.add_argument("--drop-field", action="append", default=[], metavar="NAME", help="Remove exact top-level field; repeatable (protected provenance fields cannot be removed)")
     p.add_argument("--text-field", action="append", default=[], metavar="NAME", help="Top-level text field to clean; repeatable (default: text)")
-    p.add_argument("--strip-ai-intros", action="store_true", help="Remove two exact, documented introductory prefixes when followed by content")
+    p.add_argument("--strip-ai-intros", action="store_true", help="Legacy alias for --intro-mode exact")
+    p.add_argument("--intro-mode", choices=("none", "exact", "standard"), default="none", help="Opt-in leading AI introduction rules (default: none)")
+    p.add_argument("--assistant-name", action="append", default=[], metavar="NAME", help="Extra literal AI name to match in standard mode; repeatable")
+    p.add_argument("--messages-field", action="append", default=[], metavar="NAME", help="Clean content only in assistant-role messages in this top-level array; repeatable")
+    p.add_argument("--review", metavar="PATH", help="Save bounded before/after snippets of changes as JSONL (may contain sensitive data)")
+    p.add_argument("--review-limit", type=positive_int, default=20, help="Maximum review examples (default: 20)")
+    p.add_argument("--review-chars", type=positive_int, default=240, help="Maximum characters per before/after snippet (default: 240)")
     p.add_argument("--remove-prefix", action="append", default=[], metavar="TEXT", help="Remove this exact leading text, only when content remains; repeatable")
     p.add_argument("--trim-text", action="store_true", help="Trim leading/trailing whitespace in selected text fields")
     p.add_argument("--manifest", help="Write processing report JSON to a separate file")
@@ -145,11 +169,21 @@ def split_counts(n, ratios):
 def run(args):
     src, dest = Path(args.input), Path(args.output)
     manifest = Path(args.manifest) if args.manifest else None
+    review = Path(args.review) if args.review else None
+    if args.strip_ai_intros:
+        if args.intro_mode not in ("none", "exact"):
+            raise ValueError("--strip-ai-intros conflicts with --intro-mode")
+        args.intro_mode = "exact"
     if args.shuffle and args.shuffle_strategy not in ("none", "global"):
         raise ValueError("--shuffle conflicts with the selected strategy")
     strategy = "global" if args.shuffle else args.shuffle_strategy
     if (strategy != "none") != (args.seed is not None):
         raise ValueError("shuffling requires --seed; --seed requires a shuffled strategy")
+    if args.assistant_name and args.intro_mode != "standard":
+        raise ValueError("--assistant-name requires --intro-mode standard")
+    if any(not name.strip() or name != name.strip() or len(name) > 100 for name in args.assistant_name):
+        raise ValueError("assistant names must be 1-100 characters without surrounding whitespace")
+    args.name_rules = custom_name_rules(args.assistant_name)
     if args.progress_every < 0:
         raise ValueError("--progress-every must be nonnegative")
     if any(not p for p in args.remove_prefix):
@@ -157,15 +191,16 @@ def run(args):
     if any(field.casefold() in PROTECTED for field in args.drop_field):
         raise ValueError("refusing to drop a protected provenance or license field")
     args.drop_field = list(dict.fromkeys(args.drop_field))
-    args.text_field = list(dict.fromkeys(args.text_field or ["text"]))
-    if any(field.casefold() in PROTECTED for field in args.text_field):
+    args.text_field = list(dict.fromkeys(args.text_field or ([] if args.messages_field else ["text"])))
+    args.messages_field = list(dict.fromkeys(args.messages_field))
+    if any(field.casefold() in PROTECTED for field in args.text_field + args.messages_field):
         raise ValueError("refusing to clean a protected provenance or license field")
     outputs = [dest / (name + ".jsonl") for name in ("train", "validation", "test")] if args.split else [dest]
-    paths = [src] + outputs + ([manifest] if manifest else [])
+    paths = [src] + outputs + ([manifest] if manifest else []) + ([review] if review else [])
     for i, path in enumerate(paths):
         if any(same_path(path, other) for other in paths[:i]):
-            raise ValueError("input, output, and manifest must be different paths")
-    counts = {"input_lines": 0, "blank_lines": 0, "invalid_lines": 0, "valid_records": 0, "empty_records_dropped": 0, "duplicates_dropped": 0, "output_records": 0, "cleaned_fields": 0, "dropped_fields": {field: 0 for field in args.drop_field}}
+            raise ValueError("input, output, manifest, and review must be different paths")
+    counts = {"input_lines": 0, "blank_lines": 0, "invalid_lines": 0, "valid_records": 0, "empty_records_dropped": 0, "duplicates_dropped": 0, "output_records": 0, "cleaned_fields": 0, "intro_rules": {}, "review_examples": 0, "dropped_fields": {field: 0 for field in args.drop_field}}
     input_hash = hashlib.sha256()
     rng = random.Random(args.seed)
     staged = []
@@ -177,6 +212,8 @@ def run(args):
                 db.execute("PRAGMA temp_store=FILE")
                 db.execute(f"PRAGMA cache_size={-args.cache_mib * 1024}")
                 db.execute("CREATE TABLE records (id INTEGER PRIMARY KEY, grp INTEGER, ordering BLOB, content TEXT, fingerprint BLOB)")
+                if review:
+                    db.execute("CREATE TABLE review (content TEXT NOT NULL)")
                 if args.deduplicate:
                     db.execute("CREATE UNIQUE INDEX fingerprints ON records(fingerprint)")
                 with src.open("rb") as stream:
@@ -193,7 +230,7 @@ def run(args):
                             record = json.loads(raw.decode("utf-8"), parse_constant=reject_constant, object_pairs_hook=unique_object)
                             if not isinstance(record, dict):
                                 raise ValueError("expected a JSON object")
-                            record = clean(record, args, counts)
+                            changes = clean(record, args, counts, number)
                             content = json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
                             content.encode("utf-8")  # reject unpaired surrogates before writing
                         except (ValueError, UnicodeError, RecursionError) as exc:
@@ -201,6 +238,16 @@ def run(args):
                             if args.on_error == "fail":
                                 raise ValueError(f"{src}:{number}: {exc}") from exc
                             continue
+                        # Apply metrics and review only after the record has serialized
+                        # successfully, so --on-error skip cannot report phantom edits.
+                        counts["cleaned_fields"] += changes["cleaned_fields"]
+                        for rule, amount in changes["intro_rules"].items():
+                            counts["intro_rules"][rule] = counts["intro_rules"].get(rule, 0) + amount
+                        for field, amount in changes["dropped_fields"].items():
+                            counts["dropped_fields"][field] += amount
+                        for example in changes["review"]:
+                            db.execute("INSERT INTO review(content) VALUES (?)", (json.dumps(example, ensure_ascii=False),))
+                            counts["review_examples"] += 1
                         counts["valid_records"] += 1
                         if args.drop_empty and not record:
                             counts["empty_records_dropped"] += 1
@@ -237,8 +284,14 @@ def run(args):
                     output_info.append({"path": str(path), "records": size, "sha256": sha.hexdigest()})
                 if cursor.fetchone() is not None:
                     raise RuntimeError("internal record count mismatch")
+                if review:
+                    review.parent.mkdir(parents=True, exist_ok=True)
+                    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=review.parent, prefix=".dataset-tools-", delete=False) as out:
+                        staged.append((Path(out.name), review))
+                        for row in db.execute("SELECT content FROM review ORDER BY rowid"):
+                            out.write(row[0] + "\n")
                 if manifest:
-                    report = {"tool_version": __version__, "input": {"path": str(src), "sha256": input_hash.hexdigest()}, "outputs": output_info, "statistics": counts, "settings": {"shuffle_strategy": strategy, "seed": args.seed, "chunk_records": args.chunk_records if strategy == "chunk" else None, "split": args.split, "deduplicate": args.deduplicate, "drop_empty": args.drop_empty, "on_error": args.on_error, "drop_fields": args.drop_field, "text_fields": args.text_field, "trim_text": args.trim_text, "strip_ai_intros": args.strip_ai_intros, "remove_prefixes": args.remove_prefix, "max_record_bytes": args.max_record_bytes}}
+                    report = {"tool_version": __version__, "input": {"path": str(src), "sha256": input_hash.hexdigest()}, "outputs": output_info, "statistics": counts, "settings": {"shuffle_strategy": strategy, "seed": args.seed, "chunk_records": args.chunk_records if strategy == "chunk" else None, "split": args.split, "deduplicate": args.deduplicate, "drop_empty": args.drop_empty, "on_error": args.on_error, "drop_fields": args.drop_field, "text_fields": args.text_field, "trim_text": args.trim_text, "strip_ai_intros": args.strip_ai_intros, "intro_mode": args.intro_mode, "assistant_names": args.assistant_name, "messages_fields": args.messages_field, "review": str(review) if review else None, "review_limit": args.review_limit, "review_chars": args.review_chars, "remove_prefixes": args.remove_prefix, "max_record_bytes": args.max_record_bytes}}
                     manifest.parent.mkdir(parents=True, exist_ok=True)
                     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=manifest.parent, prefix=".dataset-tools-", delete=False) as out:
                         staged.append((Path(out.name), manifest))
@@ -248,7 +301,7 @@ def run(args):
                 db.close()
         for temp_path, target in staged:
             os.replace(temp_path, target)
-        print(f"Processed {counts['input_lines']:,} lines; wrote {counts['output_records']:,} records; skipped {counts['invalid_lines']:,} invalid, {counts['duplicates_dropped']:,} duplicates", file=sys.stderr)
+        print(f"Processed {counts['input_lines']:,} lines; wrote {counts['output_records']:,} records; cleaned {counts['cleaned_fields']:,} fields; skipped {counts['invalid_lines']:,} invalid, {counts['duplicates_dropped']:,} duplicates", file=sys.stderr)
     finally:
         for temp_path, _ in staged:
             temp_path.unlink(missing_ok=True)

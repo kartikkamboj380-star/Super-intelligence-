@@ -8,7 +8,8 @@ A small, CPU-only toolkit for preparing model-independent JSONL datasets for leg
 
 - Bounded, incremental input reading; configurable maximum line size and SQLite cache. No whole-dataset in-memory list.
 - Global disk-backed shuffle or independently shuffled chunks, both seeded; exact-count train/validation/test splitting after cleaning and deduplication.
-- Optional exact duplicate removal, empty-object removal, explicit top-level field removal, conservative text trimming and exact prefix removal.
+- Optional exact duplicate removal, empty-object removal, explicit top-level field removal, and conservative AI-introduction cleaning in selected text fields or assistant messages.
+- Optional bounded before/after review snippets and rule-level counts, so changes can be inspected before use.
 - JSONL output, line-numbered errors, progress, counts, SHA-256 hashes, and an optional processing manifest.
 - Temporary output files prevent a malformed input from replacing an existing output. SQLite and staging files normally get cleaned up on failure or Ctrl-C.
 
@@ -52,6 +53,36 @@ python -m dataset_tools /content/my-data.jsonl /content/result \
 
 In a notebook shell cell, prefix each shell command with `!` or use `%%bash`. Do not upload restricted datasets to the repository.
 
+## AI introduction removal + shuffle
+
+For a dataset where each line has an assistant answer in a top-level `text` field:
+
+```bash
+python -m dataset_tools input.jsonl processed/clean-shuffled.jsonl \
+  --intro-mode standard --text-field text --shuffle --seed 42 \
+  --manifest processed/manifest.json --review processed/review.jsonl
+```
+
+For chat records with a `messages` array of `{ "role": "...", "content": "..." }`, select the array instead. Only messages with the exact role `assistant` and string `content` are cleaned; user and system messages, ordering within each conversation, source fields and other metadata remain untouched. Shuffle moves **whole records**, never individual turns:
+
+```bash
+python -m dataset_tools examples/synthetic_chat.jsonl processed/chats.jsonl \
+  --messages-field messages --intro-mode standard --shuffle --seed 42 \
+  --review processed/review.jsonl --manifest processed/chat-manifest.json
+cat processed/review.jsonl
+```
+
+The synthetic example includes English and Hindi introductions and a contextual limitation that is deliberately retained. `standard` is opt-in and rule-based, not an AI classifier. It handles a narrow set of sentence-initial identity introductions (e.g. “I'm an AI assistant.”, “I am a large language model.”, “My name is ChatGPT.”, “Hello, I'm ChatGPT, an AI assistant.”, “मैं एक एआई सहायक हूँ।” and “As an AI language model, ”), case-insensitively. Built-in names are ChatGPT, Claude, Gemini, Copilot and Bard. Add a name with `--assistant-name 'Llama-3'` (repeatable; literal text, not regex). Only complete identity sentences followed by whitespace and remaining nonblank text are removed; the `As an AI...` language-model, assistant and chatbot clauses also match. A clause followed by `I`, `my` or `me` is retained to avoid losing personal limitations. At most eight consecutive standard intros are removed. No match is made in the middle of content, on an identity-only value, on arbitrary names, on descriptions like “created by…”, or when the grammar differs. The rules may still remove meaningful content or miss an intro: inspect results and use custom exact prefixes only after reviewing the data. The older `--strip-ai-intros` keeps its original two exact, case-sensitive prefixes.
+
+`--review` is optional and writes at most 20 changed-field examples by default, with input line, field location, rules, and before/after snippets. The report is sampled in input order before shuffle or deduplication; it is not an exhaustive change log. Increase `--review-limit` or `--review-chars` deliberately. **Review files can contain sensitive data**: store them securely and do not commit them. Manifest `statistics.intro_rules` counts rule matches before deduplication, and `cleaned_fields` includes trimming and custom prefix edits. Review counts refer to successfully parsed and serialized input records even if later dropped as duplicates.
+
+For a Colab notebook, after the clone cell above, try the chat example:
+
+```python
+!python -m dataset_tools examples/synthetic_chat.jsonl /content/chats.jsonl --messages-field messages --intro-mode standard --shuffle --seed 42 --review /content/review.jsonl --manifest /content/chat-manifest.json
+!cat /content/review.jsonl
+```
+
 ## Usage
 
 Input is one JSON object per UTF-8 line. Blank lines are counted and ignored. JSON arrays/scalars, duplicate keys, non-standard NaN/Infinity, invalid UTF-8, malformed JSON, and lines larger than the limit are errors by default. Use `--on-error skip` only after reviewing the implications: skipped lines are not saved separately. Output is compact UTF-8 JSONL with one object and a newline per record. Whitespace/key serialization may change, but values and record order are otherwise preserved by default.
@@ -88,8 +119,12 @@ Run `python -m dataset_tools --help` for the complete CLI. Important options:
 | `--drop-field NAME` | Remove an exact top-level field; repeat for multiple fields. Explicitly protected source/license names are refused. |
 | `--text-field NAME` | Select an exact top-level string field for text cleaning; repeatable. Defaults to `text` if omitted. Nested fields and non-string values are untouched. |
 | `--trim-text` | Trim whitespace at both ends of selected string fields. |
-| `--strip-ai-intros` | Opt in to removing the exact leading strings `As an AI language model, ` and `As an AI assistant, `, only if non-whitespace text remains. Case-sensitive. |
-| `--remove-prefix TEXT` | Opt in to removing one exact, case-sensitive leading string; repeatable. Only one matching prefix is removed per field and only if content remains. Trim runs first, then built-in prefixes, then custom prefixes in order. |
+| `--intro-mode none` / `exact` / `standard` | Select no introduction cleaning (default), the two legacy exact prefixes, or the broader documented leading-introduction rules. |
+| `--strip-ai-intros` | Legacy alias for `--intro-mode exact`. |
+| `--assistant-name NAME` | Add a literal name for standard identity-sentence matching; repeatable and requires `--intro-mode standard`. |
+| `--messages-field NAME` | Clean assistant `content` in a top-level messages array; repeatable. If no `--text-field` is given, the default `text` field is disabled when this option is used. |
+| `--review PATH` | Write before/after JSONL snippets for review; sensitive and opt-in. `--review-limit` and `--review-chars` bound the count and snippet length. |
+| `--remove-prefix TEXT` | Opt in to removing one exact, case-sensitive leading string; repeatable. Only one matching prefix is removed per field and only if content remains. Trim runs first, then selected intro rules; custom prefixes are tried in order only if no intro rule matched. |
 | `--on-error fail` / `skip` | Abort on the first invalid line (default), or count and skip invalid/oversized lines. |
 | `--max-record-bytes N` | Maximum raw line bytes **including its newline**, default 8 MiB; oversized lines are drained incrementally. |
 | `--cache-mib N` | SQLite page-cache target, default 8 MiB; not a total process RAM limit. |
@@ -103,7 +138,7 @@ Review rules against samples and preserve meaningful instructions, conversation 
 
 A fixed input byte stream, settings and compatible Python/SQLite environment produce the same ordering and output bytes. The random-key sort uses the input's retained-record order as a tie breaker. The manifest records SHA-256 of the entire input byte stream (including skipped lines) and each output, plus counts and transformation settings; it does not include source licenses or the content of skipped records. Preserve an independent dataset card with origin, version, license, attribution, intended use, limitations, and review decisions.
 
-Files are staged next to their final destinations and individually replaced only after the full input and all staged outputs have been written. Existing destinations are overwritten. Input, outputs and manifest cannot refer to the same path or existing hard link. **Multiple replacements are not atomic as a group**: interruption, a crash, or an I/O error during replacement can leave a mix of old and new outputs or a stale manifest. Keep backups and verify manifest hashes before using results. Abrupt termination (such as SIGKILL or a Colab reset) can leave temporary files; remove `.dataset-tools-*` staging files and `dataset-tools-*` temporary directories after checking no job is using them. No resume/checkpoint support is provided.
+Files are staged next to their final destinations and individually replaced only after the full input and all staged outputs have been written. Existing destinations are overwritten. Input, outputs, manifest and review cannot refer to the same path or existing hard link. **Multiple replacements are not atomic as a group**: interruption, a crash, or an I/O error during replacement can leave a mix of old and new outputs or a stale manifest. Keep backups and verify manifest hashes before using results. Abrupt termination (such as SIGKILL or a Colab reset) can leave temporary files; remove `.dataset-tools-*` staging files and `dataset-tools-*` temporary directories after checking no job is using them. No resume/checkpoint support is provided.
 
 ## Memory and disk guide
 
@@ -125,4 +160,4 @@ Check dataset licenses, consent, permitted processing/training/redistribution, a
 
 ## Limitations
 
-This is a single-process JSONL processor, not a general-purpose distributed ETL system. It does not do near-duplicate detection, fuzzy boilerplate detection, nested cleaning, schema-specific validation, PII redaction, provenance discovery, group-aware splits, or resumption. Exact deduplication considers the **whole** cleaned object, including metadata, not just text. For safety, the built-in introduction list is deliberately narrow; it may miss most introductions, and even an exact match can be meaningful. Validate results manually and keep your original dataset unchanged.
+This is a single-process JSONL processor, not a general-purpose distributed ETL system. It does not do near-duplicate detection, fuzzy boilerplate detection, arbitrary nested cleaning, schema-specific validation, PII redaction, provenance discovery, group-aware splits, or resumption. Exact deduplication considers the **whole** cleaned object, including metadata, not just text. For safety, the introduction rules are deliberately narrow; they may miss many introductions, and even a match can be meaningful. Validate results manually and keep your original dataset unchanged.
