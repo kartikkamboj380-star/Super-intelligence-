@@ -13,3 +13,10 @@ data/
 .env
 .env.*
 !examples/synthetic_chat.jsonl
+
+# Model files and checkpoints are local artifacts, never commit them.
+*.gguf
+*.safetensors
+*.pt
+*.pth
+*.bin

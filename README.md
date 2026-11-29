@@ -1,3 +1,19 @@
+# Super-intelligence: GGUF & dataset tools
+
+## GGUF model toolkit
+
+Inspect, structurally validate and cautiously edit GGUF metadata, chat templates and selected special-token IDs without shuffling or loading tensor weights into RAM. Create SHA-256 verified backups and run separately installed llama.cpp conversion/quantization tools. Edits produce new files and check the complete tensor data region; quantization changes weights and may reduce quality. This does **not** remove identity learned in model weights or guarantee preserved coding ability.
+
+**[GGUF guide: safety, Colab, CLI examples, limitations and testing](docs/GGUF.md)**
+
+```bash
+python -m gguf_tools --help
+python -m gguf_tools inspect /path/to/model.gguf --show tokenizer.chat_template
+python -m gguf_tools validate /path/to/model.gguf --sha256 --tensor-hash
+```
+
+The existing JSONL dataset toolkit remains available below; its shuffle applies only to dataset records, never GGUF weights.
+
 # Responsible Dataset Tools
 
 A small, CPU-only toolkit for preparing model-independent JSONL datasets for legitimate AI research and training. It streams records through a disk-backed SQLite store, supports reproducible external shuffling and exact deduplication, and makes potentially destructive cleaning opt-in. It has **no runtime dependencies outside Python's standard library**.
@@ -13,7 +29,7 @@ A small, CPU-only toolkit for preparing model-independent JSONL datasets for leg
 - JSONL output, line-numbered errors, progress, counts, SHA-256 hashes, and an optional processing manifest.
 - Temporary output files prevent a malformed input from replacing an existing output. SQLite and staging files normally get cleaned up on failure or Ctrl-C.
 
-Currently **UTF-8 JSONL objects only**; no CSV, Parquet, compression, remote streams, nested field selectors, PII detection, semantic/near-duplicate detection, GPU support, or distributed execution. One record must fit in memory. See [Limitations](#limitations) before use.
+The dataset tool currently supports **UTF-8 JSONL objects only**; no CSV, Parquet, compression, remote streams, nested field selectors, PII detection, semantic/near-duplicate detection, GPU support, or distributed execution. One record must fit in memory. See [Limitations](#limitations) before use.
 
 ## Installation
 
@@ -26,7 +42,7 @@ python -m dataset_tools --help
 python -m unittest discover -s tests -v
 ```
 
-Or install locally with `python -m pip install .` and use `dataset-tools --help`. No dataset download is included. The only bundled data is a tiny synthetic example.
+Or install locally with `python -m pip install .` and use `dataset-tools --help` or `gguf-tools --help`. No dataset download is included. The only bundled data is a tiny synthetic example.
 
 ## Google Colab: copy-paste example
 
